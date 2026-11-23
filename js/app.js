@@ -6,6 +6,7 @@
 // ── State ────────────────────────────────────────────────────────────────────
 var _parsedData   = null;  // Genormaliseerde kwartierdata
 var _parsedFormat = '';    // Gedetecteerd CSV-formaat
+var _parsedMeta   = null;  // Periode, aantal dagen en volledigheid van de data
 var _simResult    = null;  // Laatste simulatieresultaat
 var _weekOffset   = 0;     // Geselecteerde week voor SOC-grafiek
 var _mode         = 'fixed'; // 'fixed' | 'dynamic'
@@ -66,10 +67,46 @@ function loadCsvText(text, name) {
 
   _parsedData   = result.data;
   _parsedFormat = result.meta.format;
+  _parsedMeta   = result.meta;
   showFileInfo(name, result.meta);
   hideAlert('alert-parse');
+  showCoverageWarning('alert-coverage', result.meta.daysCovered, result.meta.completeness);
   updateCalcButton();
   return true;
+}
+
+// ── Dekking van de data ──────────────────────────────────────────────────────
+// De besparing wordt omgerekend naar een jaar (× 365 / aantal dagen). Dat klopt
+// alleen als de data alle seizoenen dekt en geen grote gaten heeft: een batterij
+// verdient vooral in de maanden met zonne-overschot.
+const MIN_DAYS_FULL_YEAR = 350;   // minder dagen = geen volledig jaar
+const MIN_COMPLETENESS   = 0.95;  // minder = merkbare gaten in de reeks
+
+/** Geeft een waarschuwingstekst bij te weinig of onvolledige data, anders null. */
+function coverageWarning(daysCovered, completeness) {
+  const days = Math.round(daysCovered);
+  const parts = [];
+  if (days < MIN_DAYS_FULL_YEAR) {
+    parts.push(
+      `dit bestand beslaat ${days} ${days === 1 ? 'dag' : 'dagen'}, minder dan een jaar. ` +
+      'De jaarbesparing, terugverdientijd en ROI worden omgerekend naar een heel jaar. ' +
+      'Omdat niet alle seizoenen meetellen, kunnen die uitkomsten te hoog of te laag uitvallen. ' +
+      'Gebruik bij voorkeur twaalf aaneengesloten maanden.');
+  }
+  if (Number.isFinite(completeness) && completeness < MIN_COMPLETENESS) {
+    const missing = Math.max(1, Math.round((1 - completeness) * 100));
+    parts.push(
+      `${parts.length ? 'Daarnaast ontbreekt' : 'in deze periode ontbreekt'} ongeveer ${missing}% van de kwartieren. ` +
+      'De ontbrekende tijd telt wel mee bij het omrekenen naar een jaar, ' +
+      'waardoor de jaarbesparing te laag kan uitvallen.');
+  }
+  return parts.length ? 'Let op: ' + parts.join(' ') : null;
+}
+
+function showCoverageWarning(id, daysCovered, completeness) {
+  const msg = coverageWarning(daysCovered, completeness);
+  if (msg) showAlert(id, msg, 'warn');
+  else hideAlert(id);
 }
 
 // ── Voorbeelddata ────────────────────────────────────────────────────────────
@@ -321,6 +358,8 @@ function renderResults(result) {
   $('kpi-note').textContent = factor > 1.01
     ? `Gebaseerd op ${Math.round(totals.daysCovered)} dagen data, geëxtrapoleerd naar 1 jaar.`
     : `Gebaseerd op ${Math.round(totals.daysCovered)} dagen data.`;
+  showCoverageWarning('alert-result-coverage', totals.daysCovered,
+    _parsedMeta ? _parsedMeta.completeness : 1);
 
   // Update week-label
   updateWeekLabel(intervals, _weekOffset);

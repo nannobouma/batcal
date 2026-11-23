@@ -66,6 +66,7 @@
 
     <div id="file-info" class="file-info"></div>
     <div id="alert-parse" class="alert"></div>
+    <div id="alert-coverage" class="alert" style="margin-top:12px"></div>
   </div>
 
   <!-- ══ STAP 2: KIES EEN BEREKENING ═══════════════════════════════════════ -->
@@ -357,6 +358,7 @@
       </div>
     </div>
     <div id="kpi-note" style="font-size:.8rem; color:var(--text-3); margin-top:8px; text-align:right"></div>
+    <div id="alert-result-coverage" class="alert" style="margin-top:12px"></div>
 
     <!-- Kostenvergelijking -->
     <div id="comparison-section" class="card section-gap hidden">
@@ -549,7 +551,9 @@
         plus de ingevulde opslag (belasting, netkosten en marge). Het verschil is de besparing.</li>
       <li><strong>Terugverdientijd en ROI.</strong> De besparing wordt omgerekend naar een heel jaar
         (× 365 / aantal dagen in uw data). Terugverdientijd = investering / jaarbesparing.
-        ROI = (jaarbesparing × levensduur − investering) / investering.</li>
+        ROI = (jaarbesparing × levensduur − investering) / investering.
+        Beslaat uw data minder dan een jaar of ontbreken er veel kwartieren, dan verschijnt een waarschuwing:
+        de omrekening weegt dan niet alle seizoenen mee.</li>
       <li><strong>Zelfverbruik in kWh.</strong> De tabel laat zien hoeveel zonnestroom via de batterij alsnog zelf
         wordt gebruikt, hoeveel teruglevering overblijft en hoeveel kWh in de batterij verloren gaat.</li>
     </ul>
