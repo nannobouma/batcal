@@ -430,6 +430,18 @@ header > svg { flex-shrink: 0; }
   color: #7c4a03;
 }
 
+/* ── Aanvinkoptie ── */
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 14px 0 10px;
+  font-size: .875rem;
+  color: var(--text);
+  cursor: pointer;
+}
+.check-row input { margin-top: 3px; width: 16px; height: 16px; flex-shrink: 0; accent-color: var(--primary); }
+
 /* ── Voorbeelddata ── */
 .sample-row {
   display: flex;

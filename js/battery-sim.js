@@ -5,14 +5,22 @@
  * Strategie VAST TARIEF:
  *   - Zonne-surplus → opslaan in batterij
  *   - Tekort → batterij ontladen
+ *   - Nooit laden uit of leveren aan het net
  *
  * Strategie DYNAMISCH TARIEF:
- *   1. Zonne-surplus altijd opslaan (gratis, geen netkosten)
- *   2. Grid-laden ALLEEN als: goedkoopste_prijs + opslagkosten < piekprijs × roundtrip_eff
- *      (anders is arbitrage verliesgevend)
- *   3. Ontladen bij VOORKEUR tijdens de duurste kwartieren van de dag (avondpiek etc.)
- *      Buiten piekuren: alleen ontladen als SOC > 50% (reserve voor piek)
+ *   De batterij wordt zo ingezet dat de totale stroomkosten over de hele periode
+ *   minimaal zijn, met voorkennis van prijzen en eigen verbruik (dynamisch
+ *   programmeren over de laadtoestand). Afname kost EPEX + opslag, teruglevering
+ *   levert de kale EPEX-prijs op. Daaruit volgt vanzelf:
+ *   - zonne-surplus opslaan als dat later meer oplevert dan nu terugleveren;
+ *   - uit het net laden als het prijsverschil groter is dan opslag + rendementsverlies;
+ *   - (optioneel) uit de batterij terugleveren aan het net op dure momenten.
+ *   Optioneel wordt de energiebelasting verrekend over stroom die de batterij
+ *   weer teruglevert (toekomstige regeling).
  */
+
+/** Aantal stappen waarin de laadtoestand voor de planning wordt verdeeld. */
+const DYN_SOC_STEPS = 40;
 
 /**
  * @param {Array}  data      - [{timestamp: Date, delivered: kWh, returned: kWh}]
@@ -29,6 +37,10 @@ function simulateBattery(data, params, priceMap = null) {
     lifetimeYears,
     dynamicMode,
     storageCost = 0.12,
+    allowExport = false,   // batterij mag aan het net leveren (alleen dynamisch)
+    taxExempt   = false,   // energiebelasting verrekenen over teruggeleverde batterijstroom
+    energyTax   = 0,       // €/kWh incl. btw, onderdeel van storageCost
+    tradeMargin = 0,       // minimale marge per kWh voor terugleveren uit de batterij
   } = params;
 
   const chargeEff    = Math.sqrt(efficiency);
@@ -36,16 +48,47 @@ function simulateBattery(data, params, priceMap = null) {
   // Max laad/ontlaadsnelheid: 1C per uur = capacity/4 per kwartier
   const maxRatePerInterval = capacity / 4;
 
-  let soc = 0;
+  const n   = data.length;
+  const dyn = !!(dynamicMode && priceMap);
+  const refundRate = (dyn && allowExport && taxExempt)
+    ? Math.max(0, Math.min(energyTax, storageCost)) : 0;
 
-  // Dag-vooruitplanning voor dynamisch tarief
-  let gridChargeSet    = null; // Set<ts_ms> — kwartieren om uit net te laden
-  let peakDischargeSet = null; // Set<ts_ms> — kwartieren om bij voorkeur te ontladen
-  if (dynamicMode && priceMap) {
-    const plan = buildDynamicPlan(data, priceMap, params);
-    gridChargeSet    = plan.gridChargeSet;
-    peakDischargeSet = plan.peakDischargeSet;
+  // Prijs per kwartier (EPEX bij dynamisch, anders het vaste tarief)
+  const prices = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    prices[i] = getPrice(data[i].timestamp.getTime(), priceMap, fixedPrice);
   }
+
+  // Verrekening van energiebelasting geldt alleen voor stroom die uit het net is
+  // geladen. De planning schat per dag in welk deel van de batterij-inhoud uit het
+  // net komt: op een dag waarop zonne-surplus de batterij al vult, is dat (bijna) niets.
+  let exportBonus = null;
+  if (dyn && allowExport) {
+    exportBonus = new Float64Array(n).fill(-tradeMargin);
+    if (refundRate > 0) {
+      const surplusPerDay = {};
+      for (let i = 0; i < n; i++) {
+        const key = formatDayKey(data[i].timestamp);
+        surplusPerDay[key] = (surplusPerDay[key] || 0) + data[i].returned;
+      }
+      for (let i = 0; i < n; i++) {
+        const surplus  = surplusPerDay[formatDayKey(data[i].timestamp)];
+        const gridPart = Math.max(0, 1 - surplus * chargeEff / capacity);
+        exportBonus[i] = refundRate * gridPart - tradeMargin;
+      }
+    }
+  }
+
+  const planner = dyn
+    ? buildDynamicPlanner(data, prices, {
+        capacity, chargeEff, dischargeEff, maxRate: maxRatePerInterval,
+        storageCost, allowExport, exportBonus,
+      })
+    : null;
+
+  let soc     = 0;
+  let socGrid  = 0;  // deel van de laadtoestand dat uit het net is geladen
+  let socSolar = 0;  // deel dat uit eigen zonne-surplus komt
 
   const MAX_STORED = 366 * 96;
   const storedIntervals = [];
@@ -54,61 +97,90 @@ function simulateBattery(data, params, priceMap = null) {
   let totalCostRef     = 0;
   let totalCostBat     = 0;
   let totalCharged     = 0;
-  let totalDischarged  = 0;
-  let totalGridCharged = 0;
+  let totalDischarged  = 0;   // uit de batterij naar eigen verbruik
+  let totalGridCharged = 0;   // uit het net de batterij in
+  let totalExported    = 0;   // uit de batterij naar het net
+  let totalRefundKwh   = 0;   // daarvan eerder uit het net geladen
+  let totalRefund      = 0;   // verrekende energiebelasting (€)
 
-  for (let i = 0; i < data.length; i++) {
+  for (let i = 0; i < n; i++) {
     const interval = data[i];
-    const tsMs     = interval.timestamp.getTime();
-    const price    = getPrice(tsMs, priceMap, fixedPrice);
+    const price    = prices[i];
 
-    let delivered = interval.delivered;
-    let returned  = interval.returned;
+    let fromSolar = 0;  // kWh surplus de batterij in
+    let fromGrid  = 0;  // kWh uit het net de batterij in
+    let toLoad    = 0;  // kWh uit de batterij naar eigen verbruik
+    let toGrid    = 0;  // kWh uit de batterij naar het net
 
-    // ── Stap 1: Zonne-surplus opslaan ──────────────────────────────────────
-    // Altijd doen — er zijn geen netkosten bij surplus van eigen panelen
-    if (returned > 0 && soc < capacity) {
-      const maxChargeIn = Math.min(returned, maxRatePerInterval, (capacity - soc) / chargeEff);
-      soc      = Math.min(capacity, soc + maxChargeIn * chargeEff);
-      returned -= maxChargeIn;
-      totalCharged += maxChargeIn * chargeEff;
-    }
-
-    // ── Stap 2: Grid-laden (alleen dynamisch, alleen als winstgevend) ───────
-    let gridChargedThisInterval = 0;
-    if (dynamicMode && gridChargeSet && gridChargeSet.has(tsMs) && soc < capacity * 0.95) {
-      const spaceLeft   = capacity - soc;
-      const maxChargeIn = Math.min(spaceLeft / chargeEff, maxRatePerInterval);
-      soc       = Math.min(capacity, soc + maxChargeIn * chargeEff);
-      delivered += maxChargeIn; // extra netafname
-      totalCharged            += maxChargeIn * chargeEff;
-      totalGridCharged        += maxChargeIn;
-      gridChargedThisInterval  = maxChargeIn;
-    }
-
-    // ── Stap 3: Ontladen ────────────────────────────────────────────────────
-    if (delivered > 0 && soc > 0) {
-      const shouldDischarge = decideDischargeDynamic(
-        dynamicMode, tsMs, peakDischargeSet, soc, capacity
-      );
-
-      if (shouldDischarge) {
-        const maxDischarge = Math.min(delivered, soc * dischargeEff, maxRatePerInterval);
-        soc       = Math.max(0, soc - maxDischarge / dischargeEff);
-        delivered -= maxDischarge;
-        totalDischarged += maxDischarge;
+    if (dyn) {
+      // ── Dynamisch: volg de kosten-optimale planning ───────────────────────
+      const next  = planner.next(i, soc);
+      const delta = next - soc;
+      if (delta > 1e-9) {
+        const input = delta / chargeEff;
+        fromSolar = Math.min(input, interval.returned);
+        fromGrid  = input - fromSolar;
+      } else if (delta < -1e-9) {
+        const output = -delta * dischargeEff;
+        toLoad = Math.min(output, interval.delivered);
+        toGrid = output - toLoad;
+      }
+      soc = Math.min(capacity, Math.max(0, next));
+    } else {
+      // ── Vast tarief: surplus opslaan, tekort uit de batterij ──────────────
+      if (interval.returned > 0 && soc < capacity) {
+        fromSolar = Math.min(interval.returned, maxRatePerInterval, (capacity - soc) / chargeEff);
+        soc = Math.min(capacity, soc + fromSolar * chargeEff);
+      }
+      if (interval.delivered > 0 && soc > 0) {
+        toLoad = Math.min(interval.delivered, soc * dischargeEff, maxRatePerInterval);
+        soc = Math.max(0, soc - toLoad / dischargeEff);
       }
     }
 
-    // ── Kosten ──────────────────────────────────────────────────────────────
-    // Bij dynamisch tarief betaalt de consument EPEX + opslagkosten per kWh uit het net.
-    // Elke kWh die de batterij bespaart vermijdt dus de volle consumentenprijs.
-    const consumerPrice = dynamicMode ? price + storageCost : price;
-    const costRef = interval.delivered * consumerPrice - interval.returned * feedInPrice;
-    const costBat = delivered          * consumerPrice - returned          * feedInPrice;
+    // ── Herkomst van de batterij-inhoud bijhouden ───────────────────────────
+    // Eigen verbruik gebruikt eerst opgeslagen zonnestroom, teruglevering eerst
+    // stroom die uit het net is geladen.
+    let gridExported = 0;
+    if (dyn) {
+      socGrid  += fromGrid  * chargeEff;
+      socSolar += fromSolar * chargeEff;
 
-    totalCostRef += costRef;
-    totalCostBat += costBat;
+      const loadDraw      = toLoad / dischargeEff;
+      const solarForLoad  = Math.min(socSolar, loadDraw);
+      socSolar -= solarForLoad;
+      socGrid   = Math.max(0, socGrid - (loadDraw - solarForLoad));
+
+      const exportDraw    = toGrid / dischargeEff;
+      const gridForExport = Math.min(socGrid, exportDraw);
+      socGrid  -= gridForExport;
+      socSolar  = Math.max(0, socSolar - (exportDraw - gridForExport));
+      gridExported = gridForExport * dischargeEff;
+    }
+
+    const delivered = interval.delivered + fromGrid - toLoad;
+    const returned  = interval.returned  - fromSolar + toGrid;
+
+    totalCharged     += (fromSolar + fromGrid) * chargeEff;
+    totalGridCharged += fromGrid;
+    totalDischarged  += toLoad;
+    totalExported    += toGrid;
+
+    // ── Kosten ──────────────────────────────────────────────────────────────
+    // Dynamisch: afname kost EPEX + opslag, teruglevering levert de EPEX-prijs op.
+    // Vast: de ingevulde afname- en terugleverprijs.
+    const consumerPrice = dyn ? price + storageCost : price;
+    const feedPrice     = dyn ? price : feedInPrice;
+    const costRef = interval.delivered * consumerPrice - interval.returned * feedPrice;
+    // Energiebelasting wordt alleen verrekend over stroom die de batterij eerst uit
+    // het net heeft geladen en nu weer teruglevert.
+    const refund  = gridExported * refundRate;
+    const costBat = delivered * consumerPrice - returned * feedPrice - refund;
+
+    totalCostRef   += costRef;
+    totalCostBat   += costBat;
+    totalRefund    += refund;
+    totalRefundKwh += gridExported;
 
     const monthKey = formatMonthKey(interval.timestamp);
     if (!monthly[monthKey]) {
@@ -149,7 +221,7 @@ function simulateBattery(data, params, priceMap = null) {
 
   const totalDeliveredRef = Object.values(monthly).reduce((s, m) => s + m.deliveredRef, 0);
   const selfSufficiency   = totalDeliveredRef > 0 ? (totalDischarged / totalDeliveredRef * 100) : 0;
-  const dailyThroughput   = totalDischarged / daysCovered;
+  const dailyThroughput   = (totalDischarged + totalExported) / daysCovered;
   const utilizationPct    = capacity > 0 ? (dailyThroughput / capacity * 100) : 0;
 
   const monthlyArr = Object.entries(monthly)
@@ -170,6 +242,9 @@ function simulateBattery(data, params, priceMap = null) {
       totalCharged,
       totalDischarged,
       totalGridCharged,
+      totalExported,
+      totalRefund,
+      totalRefundKwh,
       costWithout: totalCostRef,
       costWith: totalCostBat,
       annualizeFactor,
@@ -183,119 +258,95 @@ function simulateBattery(data, params, priceMap = null) {
   };
 }
 
-// ── Dag-vooruitplanning voor dynamisch tarief ─────────────────────────────────
+// ── Kosten-optimale planning voor dynamisch tarief ────────────────────────────
 
 /**
- * Bepaalt per dag welke kwartieren geschikt zijn voor grid-laden en voor piek-ontladen.
+ * Rekent van achter naar voren uit wat een bepaalde laadtoestand op elk moment
+ * nog aan toekomstige kosten betekent (dynamisch programmeren, met lineaire
+ * interpolatie tussen de roosterpunten van de laadtoestand).
  *
- * Prioriteit:
- *   1. Zonne-surplus opslaan (gratis) — altijd voorrang
- *   2. Grid-arbitrage alleen met restcapaciteit na verwacht surplus
- *   3. Grid-laden alleen als prijsverschil winstgevend is na opslagkosten + roundtrip-verlies
- *   4. Grid-laden alleen in kwartieren VÓÓR de zonperiode als er genoeg ruimte overblijft,
- *      of NA de zonperiode als de batterij dan leeg genoeg is
+ * Geeft { next(t, soc) } terug: de beste laadtoestand ná kwartier t.
+ *
+ * opts.exportBonus: per kwartier het bedrag dat in de PLANNING bij de EPEX-prijs
+ * wordt geteld voor stroom die de batterij aan het net levert (verwachte
+ * verrekende energiebelasting min de minimale marge); null als de batterij niet
+ * mag terugleveren. De echte kosten worden in simulateBattery berekend.
  */
-function buildDynamicPlan(data, priceMap, params) {
-  const { capacity, efficiency, fixedPrice, storageCost = 0.12 } = params;
-  const chargeEff = Math.sqrt(efficiency);
-  const roundtrip = efficiency;
+function buildDynamicPlanner(data, prices, opts) {
+  const { capacity, chargeEff, dischargeEff, maxRate, storageCost, allowExport, exportBonus } = opts;
+  const n = data.length;
+  const N = DYN_SOC_STEPS;
+  const G = N + 1;
+  const h = capacity / N;
+  const maxUp   = maxRate * chargeEff;      // max stijging laadtoestand per kwartier
+  const maxDown = maxRate / dischargeEff;   // max daling laadtoestand per kwartier
 
-  const gridChargeSet    = new Set();
-  const peakDischargeSet = new Set();
+  // value[t*G + i] = minimale kosten vanaf kwartier t bij laadtoestand i*h
+  const value = new Float64Array((n + 1) * G);
 
-  // Groepeer per dag
-  const days = {};
-  for (const iv of data) {
-    const key = formatDayKey(iv.timestamp);
-    if (!days[key]) days[key] = [];
-    days[key].push(iv);
+  function valueAt(base, soc) {
+    let x = soc / h;
+    if (x <= 0) return value[base];
+    if (x >= N) return value[base + N];
+    const i0 = Math.floor(x);
+    const f  = x - i0;
+    return value[base + i0] * (1 - f) + value[base + i0 + 1] * f;
   }
 
-  for (const intervals of Object.values(days)) {
-    // Bereken verwacht zonne-surplus voor deze dag
-    let expectedSurplus = 0;
-    for (const iv of intervals) {
-      expectedSurplus += iv.returned; // kWh teruglevering = zonne-surplus
-    }
-    // Hoeveel daarvan past in de batterij (rekening houdend met laadefficiëntie)
-    const solarChargeable = Math.min(expectedSurplus * chargeEff, capacity);
+  /** Beste volgende laadtoestand voor kwartier t vanaf soc; zet ook best.cost. */
+  const best = { soc: 0, cost: 0 };
+  function solve(t, soc) {
+    const d    = data[t].delivered;
+    const r    = data[t].returned;
+    const buy  = prices[t] + storageCost;
+    const sell = prices[t];
+    const sellBat = sell + (exportBonus ? exportBonus[t] : 0);
+    const base = (t + 1) * G;
 
-    // Restcapaciteit beschikbaar voor grid-laden
-    const gridChargeRoom = Math.max(0, capacity - solarChargeable);
+    let lo = Math.max(0, soc - maxDown);
+    if (!allowExport) lo = Math.max(lo, soc - d / dischargeEff);
+    const hi = Math.min(capacity, soc + maxUp);
 
-    // Als zonnepanelen de batterij al (bijna) vullen, geen grid-laden nodig
-    if (gridChargeRoom < capacity * 0.1) {
-      // Alleen piek-ontladen markeren, geen grid-laden
-      markPeakDischarge(intervals, priceMap, fixedPrice, peakDischargeSet);
-      continue;
-    }
-
-    // Prijs per kwartier
-    const priced = intervals.map(iv => ({
-      tsMs:  iv.timestamp.getTime(),
-      price: getPrice(iv.timestamp.getTime(), priceMap, fixedPrice),
-      returned: iv.returned,
-    }));
-
-    const sorted = [...priced].sort((a, b) => a.price - b.price);
-    const n = sorted.length;
-
-    // Duurste 25% = piek-ontlaadkwartieren
-    const peakCount = Math.max(1, Math.floor(n * 0.25));
-    const peakSlice = sorted.slice(n - peakCount);
-
-    const avgPeakConsumerPrice = peakSlice.reduce((s, p) => s + p.price, 0) / peakSlice.length + storageCost;
-    const profitThreshold = avgPeakConsumerPrice * roundtrip;
-
-    // Goedkoopste kwartieren die GEEN zon-uren zijn (surplus > 0 = zon)
-    // Grid-laden tijdens zonuren is zinloos: de batterij vult zich al gratis
-    const cheapNoSolar = sorted.filter(p => p.returned === 0);
-    const cheapCount = Math.max(1, Math.floor(cheapNoSolar.length * 0.25));
-    const cheapSlice = cheapNoSolar.slice(0, cheapCount);
-
-    const maxChargePerInterval = capacity / 4;
-    let dailyChargeCapLeft = gridChargeRoom;
-
-    for (const { tsMs, price } of cheapSlice) {
-      if (dailyChargeCapLeft <= 0) break;
-      const loadCost = price + storageCost;
-      if (loadCost < profitThreshold) {
-        gridChargeSet.add(tsMs);
-        dailyChargeCapLeft -= maxChargePerInterval;
+    let bestSoc = soc, bestCost = Infinity;
+    const consider = next => {
+      const delta = next - soc;
+      let cost;
+      if (delta >= 0) {
+        const input     = delta / chargeEff;
+        const fromSolar = input < r ? input : r;
+        cost = (d + input - fromSolar) * buy - (r - fromSolar) * sell;
+      } else {
+        const output = -delta * dischargeEff;
+        const toLoad = output < d ? output : d;
+        cost = (d - toLoad) * buy - r * sell - (output - toLoad) * sellBat;
       }
-    }
+      cost += valueAt(base, next);
+      if (cost < bestCost - 1e-12) { bestCost = cost; bestSoc = next; }
+    };
+    const clamp = x => (x < lo ? lo : x > hi ? hi : x);
 
-    // Piek-ontladen markeren
-    for (const { tsMs } of peakSlice) {
-      peakDischargeSet.add(tsMs);
+    consider(soc);                              // niets doen
+    consider(clamp(soc - d / dischargeEff));    // eigen verbruik precies dekken
+    consider(clamp(soc + r * chargeEff));       // surplus precies opslaan
+    consider(lo);
+    consider(hi);
+    for (let j = Math.ceil(lo / h - 1e-9); j * h <= hi + 1e-9; j++) consider(clamp(j * h));
+
+    best.soc  = bestSoc;
+    best.cost = bestCost;
+  }
+
+  for (let t = n - 1; t >= 0; t--) {
+    const row = t * G;
+    for (let i = 0; i <= N; i++) {
+      solve(t, i * h);
+      value[row + i] = best.cost;
     }
   }
 
-  return { gridChargeSet, peakDischargeSet };
-}
-
-/** Markeer de duurste 25% kwartieren van een dag als piek-ontlaadmomenten */
-function markPeakDischarge(intervals, priceMap, fixedPrice, peakDischargeSet) {
-  const priced = intervals.map(iv => ({
-    tsMs: iv.timestamp.getTime(),
-    price: getPrice(iv.timestamp.getTime(), priceMap, fixedPrice),
-  }));
-  const sorted = [...priced].sort((a, b) => a.price - b.price);
-  const peakCount = Math.max(1, Math.floor(sorted.length * 0.25));
-  for (const { tsMs } of sorted.slice(sorted.length - peakCount)) {
-    peakDischargeSet.add(tsMs);
-  }
-}
-
-/**
- * Beslissing of we nu ontladen:
- * - Vast tarief: altijd ontladen bij tekort
- * - Dynamisch: voorkeur voor piekuren; buiten piek alleen als SOC > 50% (reserve voor piek)
- */
-function decideDischargeDynamic(dynamicMode, tsMs, peakDischargeSet, soc, capacity) {
-  if (!dynamicMode || !peakDischargeSet) return true;
-  if (peakDischargeSet.has(tsMs)) return true;          // piekuur: altijd ontladen
-  return soc > capacity * 0.50;                          // buiten piek: alleen bij >50% SOC
+  return {
+    next(t, soc) { solve(t, soc); return best.soc; },
+  };
 }
 
 // ── Prijs-lookup ──────────────────────────────────────────────────────────────

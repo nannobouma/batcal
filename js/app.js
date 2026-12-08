@@ -234,6 +234,15 @@ function showFileInfo(filename, meta) {
 function initModeToggle() {
   $('btn-fixed').addEventListener('click',   () => setMode('fixed'));
   $('btn-dynamic').addEventListener('click', () => setMode('dynamic'));
+
+  // Extra instellingen voor terugleveren uit de batterij
+  const sync = () => {
+    $('export-options').style.display = $('p-export').checked ? 'block' : 'none';
+    $('tax-options').style.display    = $('p-tax-exempt').checked ? '' : 'none';
+  };
+  $('p-export').addEventListener('change', sync);
+  $('p-tax-exempt').addEventListener('change', sync);
+  sync();
 }
 
 function setMode(mode) {
@@ -331,7 +340,11 @@ function getParams() {
     feedInPrice:   parseFloat($('p-feedin').value)        || 0,
     lifetimeYears: parseFloat($('p-lifetime').value)      || 10,
     dynamicMode:   _mode === 'dynamic',
-    storageCost:   parseFloat($('p-storage-cost')?.value) || 0.12,
+    storageCost:   numOr('p-storage-cost', 0.12),
+    allowExport:   $('p-export').checked,
+    taxExempt:     $('p-export').checked && $('p-tax-exempt').checked,
+    energyTax:     Math.max(0, numOr('p-energy-tax', 0.11)),
+    tradeMargin:   Math.max(0, numOr('p-trade-margin', 0.02)),
   };
 }
 
@@ -405,7 +418,31 @@ function renderComparison(fixedResult, dynResult, params) {
   const note = $('ct-note');
   const storageCost = params.storageCost || 0.12;
   note.innerHTML = `<strong>Vast tarief:</strong> €${params.fixedPrice.toFixed(2)}/kWh afname, €${params.feedInPrice.toFixed(2)}/kWh teruglevering.<br>` +
-    `<strong>Dynamisch tarief:</strong> EPEX SPOT day-ahead + €${storageCost.toFixed(2)}/kWh opslagkosten (netkosten + leveranciersmarge).`;
+    `<strong>Dynamisch tarief:</strong> afname tegen EPEX SPOT day-ahead + €${storageCost.toFixed(2)}/kWh opslag, ` +
+    `teruglevering tegen de EPEX-prijs van dat kwartier.`;
+
+  // Wat de batterij bij dynamisch tarief deed
+  const detail = $('ct-dyn-detail');
+  if (dynResult) {
+    const d   = dynResult.totals;
+    const kwh = v => `${Math.round(v * d.annualizeFactor).toLocaleString('nl-NL')} kWh`;
+    let html = `<strong>Batterij bij dynamisch tarief (per jaar):</strong> ${kwh(d.totalGridCharged)} uit het net geladen, ` +
+      `${kwh(d.totalDischarged)} geleverd aan eigen verbruik`;
+    if (params.allowExport) {
+      html += `, ${kwh(d.totalExported)} teruggeleverd aan het net.`;
+      html += params.taxExempt
+        ? ` Daarvan was ${kwh(d.totalRefundKwh)} eerder uit het net geladen; daarover is ` +
+          `€${(d.totalRefund * d.annualizeFactor).toFixed(0)} energiebelasting verrekend ` +
+          `(€${Math.min(params.energyTax, storageCost).toFixed(2)}/kWh, zit in de besparing).`
+        : ` Energiebelasting over teruggeleverde batterijstroom is niet verrekend.`;
+    } else {
+      html += `. De batterij levert niet aan het net.`;
+    }
+    detail.innerHTML = html;
+    detail.style.display = '';
+  } else {
+    detail.style.display = 'none';
+  }
 
   section.classList.remove('hidden');
 }

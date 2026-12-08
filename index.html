@@ -6,7 +6,7 @@
   <title>Thuisbatterij ROI Calculator</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
-  <link rel="stylesheet" href="css/style.css?v=15">
+  <link rel="stylesheet" href="css/style.css?v=16">
 </head>
 <body>
 
@@ -134,15 +134,43 @@
     <div id="dynamic-note" style="display:none; margin-top:16px">
       <div class="tariff-note" style="max-width:680px; margin-bottom:12px">
         <strong>Dynamisch tarief</strong>: historische EPEX SPOT kwartierdata via energyzero.nl.
-        De batterij laadt uit het net <em>alleen</em> als het prijsverschil groter is dan de opslagkosten
-        plus roundtrip-verlies. Ontladen gebeurt bij voorkeur tijdens de duurste kwartieren van de dag.
-        Zonne-surplus wordt altijd opgeslagen (geen netkosten).
+        Afname kost de EPEX-prijs plus de opslag hieronder; teruglevering levert de EPEX-prijs van dat
+        kwartier op (de vaste terugleverprijs hierboven geldt alleen bij vast tarief). De batterij wordt zo
+        ingezet dat de stroomkosten zo laag mogelijk zijn: laden uit het net gebeurt alleen als het
+        prijsverschil groter is dan de opslag plus het roundtrip-verlies.
       </div>
-      <div class="param-grid" style="max-width:440px">
+      <div class="param-grid">
         <div class="param-group">
-          <label for="p-storage-cost">Opslagkosten (dynamisch tarief)</label>
+          <label for="p-storage-cost">Opslag op EPEX-prijs</label>
           <input type="number" id="p-storage-cost" value="0.12" min="0" max="0.50" step="0.01">
-          <div class="param-unit">€/kWh — netkosten + leveranciersmarge bij laden uit net</div>
+          <div class="param-unit">€/kWh — energiebelasting, btw en marge bij afname</div>
+        </div>
+      </div>
+
+      <label class="check-row">
+        <input type="checkbox" id="p-export">
+        <span>Batterij mag terugleveren aan het net (handelen op prijsverschil)</span>
+      </label>
+      <div id="export-options" style="display:none">
+        <div class="param-grid">
+          <div class="param-group">
+            <label for="p-trade-margin">Minimale marge voor terugleveren</label>
+            <input type="number" id="p-trade-margin" value="0.02" min="0" max="0.50" step="0.01">
+            <div class="param-unit">€/kWh — de batterij levert alleen aan het net als dat per kWh minstens dit
+              bedrag meer oplevert dan de stroom bewaren, bovenop het roundtrip-verlies</div>
+          </div>
+        </div>
+        <label class="check-row">
+          <input type="checkbox" id="p-tax-exempt">
+          <span>Geen energiebelasting over stroom die de batterij weer teruglevert (verwachte regeling,
+            ingangsdatum nog onbekend)</span>
+        </label>
+        <div id="tax-options" class="param-grid" style="display:none">
+          <div class="param-group">
+            <label for="p-energy-tax">Energiebelasting</label>
+            <input type="number" id="p-energy-tax" value="0.11" min="0" max="0.50" step="0.01">
+            <div class="param-unit">€/kWh incl. btw — het deel van de opslag dat wordt verrekend</div>
+          </div>
         </div>
       </div>
     </div>
@@ -405,6 +433,7 @@
         </tbody>
       </table>
       <div id="ct-note" class="tariff-note" style="margin-top:12px"></div>
+      <div id="ct-dyn-detail" class="tariff-note" style="margin-top:8px; display:none"></div>
     </div>
 
     <!-- Energiebalans zonnestroom -->
@@ -538,17 +567,31 @@
       <li><strong>Vast tarief.</strong> Elk kwartier waarin u teruglevert, gaat dat overschot eerst de batterij in
         tot die vol is. Elk kwartier waarin u stroom afneemt, levert de batterij zoveel mogelijk daarvan. De
         batterij laadt nooit uit het net en levert nooit aan het net.</li>
-      <li><strong>Dynamisch tarief.</strong> Zonne-overschot wordt ook hier altijd opgeslagen. Daarnaast wordt per
-        dag vooruitgekeken naar de prijzen: de batterij laadt in de goedkoopste kwartieren zonder zon uit het net,
-        maar alleen als dat na aftrek van de opslagkosten en het rendementsverlies nog iets oplevert, en alleen in
-        de ruimte die het verwachte zonne-overschot overlaat. Ontladen gebeurt bij voorkeur in het duurste kwart
-        van de dag; daarbuiten alleen als de batterij meer dan half vol is.</li>
+      <li><strong>Dynamisch tarief.</strong> Afname kost de EPEX-prijs van dat kwartier plus de ingevulde opslag
+        (energiebelasting, btw en marge); teruglevering levert de kale EPEX-prijs op, en kost dus geld als die
+        prijs negatief is. De calculator zoekt de inzet van de batterij waarbij uw totale stroomkosten over de
+        hele periode het laagst zijn. Daaruit volgt vanzelf wanneer zonne-overschot wordt opgeslagen, wanneer de
+        batterij uit het net laadt (alleen als het prijsverschil groter is dan de opslag plus het
+        rendementsverlies) en op welke momenten hij uw verbruik dekt.</li>
+      <li><strong>Terugleveren uit de batterij (optioneel).</strong> Staat deze optie aan, dan mag de batterij op
+        dure momenten ook aan het net leveren: zonne-overschot van de middag dat 's avonds meer oplevert, of
+        stroom die goedkoop uit het net is geladen. Dat gebeurt alleen als het per kWh minstens de ingevulde
+        minimale marge meer oplevert dan de stroom bewaren. Staat de optie uit, dan levert de batterij nooit aan
+        het net.</li>
+      <li><strong>Energiebelasting verrekenen (optioneel).</strong> Er wordt gewerkt aan een regeling waarbij u
+        geen energiebelasting betaalt over stroom die u in de batterij opslaat en later weer teruglevert. Het is
+        nog niet duidelijk wanneer en in welke vorm die regeling er komt; daarom kunt u zelf aangeven of ermee
+        gerekend mag worden. Staat het aan, dan krijgt u het ingevulde bedrag aan energiebelasting terug over elke
+        kWh die de batterij eerst uit het net heeft geladen en later weer teruglevert. Over teruggeleverde
+        zonnestroom en over stroom die u zelf verbruikt wordt niets verrekend. De calculator houdt daarvoor bij
+        welk deel van de batterij-inhoud uit het net komt; eigen verbruik gebruikt eerst de opgeslagen
+        zonnestroom. Zonder deze regeling loont laden uit het net om later terug te leveren zelden.</li>
       <li><strong>Rendementsverlies.</strong> De roundtrip-efficiëntie wordt gelijk verdeeld over laden en
         ontladen. Bij 85% gaat van elke kWh die u opslaat ongeveer 0,15 kWh verloren.</li>
       <li><strong>Vermogen.</strong> De batterij kan in één uur volledig laden of ontladen (bij 5 kWh dus 5 kW).</li>
       <li><strong>Kosten.</strong> Voor elk kwartier worden de kosten zonder en met batterij berekend:
-        afname × prijs − teruglevering × terugleverprijs. Bij een dynamisch tarief is de afnameprijs de EPEX-prijs
-        plus de ingevulde opslag (belasting, netkosten en marge). Het verschil is de besparing.</li>
+        afname × prijs − teruglevering × terugleverprijs. Bij een vast tarief zijn dat de ingevulde prijzen, bij
+        een dynamisch tarief de prijzen zoals hierboven beschreven. Het verschil is de besparing.</li>
       <li><strong>Terugverdientijd en ROI.</strong> De besparing wordt omgerekend naar een heel jaar
         (× 365 / aantal dagen in uw data). Terugverdientijd = investering / jaarbesparing.
         ROI = (jaarbesparing × levensduur − investering) / investering.
@@ -564,8 +607,11 @@
       <li>rente, onderhoud, subsidie en restwaarde;</li>
       <li>een jaar dat anders verloopt dan het jaar in uw data (weer, verbruik, een warmtepomp of elektrische auto
         erbij);</li>
-      <li>bij dynamisch tarief: de planning kent de prijzen én uw verbruik van de hele dag vooraf. Een echte
-        batterij moet dat voorspellen en haalt dus iets minder.</li>
+      <li>bij dynamisch tarief: de berekening kent alle prijzen én uw verbruik en zonne-overschot vooraf en kiest
+        daarmee de best mogelijke inzet. De uitkomst is dus het maximaal haalbare; een echte batterij moet
+        voorspellen en haalt minder;</li>
+      <li>bij terugleveren uit de batterij: eventuele terugleverkosten of een maximum aan teruglevering bij uw
+        leverancier, en de extra slijtage door het vaker laden en ontladen.</li>
     </ul>
 
     <h3>Optie 2 — Piekverlaging berekenen</h3>
@@ -647,12 +693,12 @@
   </form>
 </dialog>
 
-<script src="js/csv-parser.js?v=15"></script>
-<script src="js/battery-sim.js?v=15"></script>
-<script src="js/peak-sim.js?v=15"></script>
-<script src="js/pricing.js?v=15"></script>
-<script src="js/charts.js?v=15"></script>
-<script src="js/app.js?v=15"></script>
+<script src="js/csv-parser.js?v=16"></script>
+<script src="js/battery-sim.js?v=16"></script>
+<script src="js/peak-sim.js?v=16"></script>
+<script src="js/pricing.js?v=16"></script>
+<script src="js/charts.js?v=16"></script>
+<script src="js/app.js?v=16"></script>
 
 </body>
 </html>
